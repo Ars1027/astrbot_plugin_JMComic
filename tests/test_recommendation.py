@@ -84,11 +84,11 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
     def saved(self):
         return self.storage[self.module.KV_RECOMMENDATION_KEY]
 
-    async def test_default_is_weekly_most_viewed_with_hanman_excluded(self):
+    async def test_default_is_weekly_most_viewed_with_default_exclusions(self):
         state, cover = await self.service.get_today()
         self.plugin._fetch_recommendation_page.assert_awaited_once_with(1, "mv", "week")
         self.assertEqual(state.source_period, "week")
-        self.assertEqual(state.source_excluded_tags, ["韩漫"])
+        self.assertEqual(state.source_excluded_tags, ["韩漫", "青年漫"])
         text = self.service.message(state, cover).chain[-1].text
         self.assertIn("周榜", text)
         self.assertIn("Most Viewed", text)
@@ -176,6 +176,34 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         state, _ = await unfiltered.recommendation.get_today()
         self.assertEqual(state.album_id, "1")
         self.assertEqual(state.source_excluded_tags, [])
+
+    async def test_hashtags_match_listing_category_and_details_exactly(self):
+        plugin = self.make_plugin(
+            {
+                **self.config,
+                "recommendation": {"exclude_tags": ["#青年漫 #韩漫", "#A B"]},
+            }
+        )
+        page = _FakePage(
+            [
+                ("1", "a", ["青年漫"]),
+                ("2", "b", []),
+                ("3", "c", []),
+                ("4", "d", ["A B"]),
+                ("5", "e", ["青年漫画"]),
+            ]
+        )
+        page.content = [("2", {"category": {"title": "＃韓漫"}})]
+        plugin._fetch_recommendation_page.return_value = page
+        service = plugin.recommendation
+        service._fetch_detail.side_effect = lambda album_id: types.SimpleNamespace(
+            name="详情", tags=["#青年漫"] if album_id == "3" else ["青年漫画"]
+        )
+        state, _ = await service.get_today()
+        self.assertEqual(state.album_id, "5")
+        self.assertEqual(
+            service._fetch_detail.await_args_list, [mock.call("3"), mock.call("5")]
+        )
 
     async def test_time_range_is_configurable_and_kept_until_reset(self):
         for label, period in (
@@ -452,7 +480,7 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         unrelated.write_text("keep")
         sends_before = self.plugin.context.send_message.await_count
         await self.service.reset_today()
-        self.assertEqual(self.saved(), {})
+        self.assertEqual(self.saved(), {"recent_ids": ["1"]})
         self.assertIsNone(self.service.state)
         self.assertFalse(image_path.exists())
         self.assertTrue(unrelated.exists())
@@ -462,7 +490,8 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
             self.module.random, "choice", side_effect=lambda rows: rows[-1]
         ):
             fresh, _ = await restarted.recommendation.get_today()
-        self.assertEqual(fresh.album_id, "10")
+        self.assertEqual(fresh.album_id, "11")
+        self.assertEqual(self.saved()["recent_ids"], ["1", "11"])
         self.assertEqual(fresh.attempted_targets, [])
         self.assertEqual(fresh.sent_targets, [])
 
@@ -479,12 +508,13 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.context.send_message.side_effect = send
         push = asyncio.create_task(self.service.push_today())
         await started.wait()
+        chosen_id = self.saved()["album_id"]
         reset = asyncio.create_task(self.service.reset_today())
         await asyncio.sleep(0)
         self.assertFalse(reset.done())
         release.set()
         await asyncio.gather(push, reset)
-        self.assertEqual(self.saved(), {})
+        self.assertEqual(self.saved(), {"recent_ids": [chosen_id]})
         self.assertIsNone(self.service.state)
 
     async def test_failed_reset_does_not_clear_memory_or_cover(self):
@@ -537,6 +567,32 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.service._fetch_cover.assert_awaited_once()
         self.assertTrue(all(cover == self.cover for _, cover in results))
 
+    async def test_daily_preview_shared_by_manual_push_and_restart(self):
+        self.service.top_n = 1
+        self.service.targets = ["bot:FriendMessage:456"]
+        self.service._fetch_detail.side_effect = lambda _: types.SimpleNamespace(
+            name="标题", tags=[], episode_list=[("77", "1", "章节")]
+        )
+        buffer = io.BytesIO()
+        Image.new("RGB", (4, 6), "red").save(buffer, "JPEG")
+        preview = buffer.getvalue()
+        with mock.patch.object(
+            self.module, "album_preview", return_value=preview
+        ) as render:
+            state, image = await self.service.get_today()
+            self.assertEqual(image, preview)
+            self.assertEqual(state.chapter_id, "77")
+            await self.service.push_today()
+            sent = self.plugin.context.send_message.call_args.args[1].chain[0]
+            self.assertEqual(
+                base64.b64decode(sent.file.removeprefix("base64://")), preview
+            )
+            restarted = self.make_plugin()
+            _, cached = await restarted.recommendation.get_today()
+            self.assertEqual(cached, preview)
+            restarted.recommendation._fetch_detail.assert_not_awaited()
+            render.assert_awaited_once_with(self.plugin, "77", self.cover)
+
     async def test_restart_keeps_selection_despite_changed_top_n(self):
         original, _ = await self.service.get_today()
         restarted = self.make_plugin({**self.config, "recommendation": {"top_n": "3"}})
@@ -559,6 +615,56 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(not p.exists() for p in old))
         self.assertTrue(unrelated.exists())
 
+    async def test_history_skips_full_page_before_details_and_survives_restart(self):
+        self.plugin._fetch_recommendation_page.return_value = _FakePage(
+            [("1", "a", [])]
+        )
+        await self.service.get_today()
+        self.clock += timedelta(days=1)
+        restarted = self.make_plugin()
+        restarted._fetch_recommendation_page.side_effect = [
+            _FakePage([("1", "a", [])], page_count=2),
+            _FakePage([("2", "b", ["青年漫"]), ("3", "c", [])], page=2, page_count=2),
+        ]
+        state, _ = await restarted.recommendation.get_today()
+        self.assertEqual(state.album_id, "3")
+        restarted.recommendation._fetch_detail.assert_awaited_once_with("3")
+        self.assertEqual(self.saved()["recent_ids"], ["1", "3"])
+
+    async def test_history_rolls_over_at_500_even_without_tag_filter(self):
+        ids = [str(i) for i in range(1, 501)]
+        self.storage[self.module.KV_RECOMMENDATION_KEY] = {"recent_ids": ids}
+        plugin = self.make_plugin(
+            {**self.config, "recommendation": {"exclude_tags": [], "top_n": 1}}
+        )
+        plugin._fetch_recommendation_page.return_value = _FakePage(
+            [("1", "a", []), ("500", "b", []), ("501", "c", [])]
+        )
+        state, _ = await plugin.recommendation.get_today()
+        self.assertEqual(state.album_id, "501")
+        self.assertEqual(self.saved()["recent_ids"], ids[1:] + ["501"])
+        self.clock += timedelta(days=1)
+        state, _ = await plugin.recommendation.get_today()
+        self.assertEqual(state.album_id, "1")
+        self.assertEqual(self.saved()["recent_ids"], ids[2:] + ["501", "1"])
+
+    async def test_reset_preserves_legacy_pick_and_exhausted_list_sends_nothing(self):
+        self.storage[self.module.KV_RECOMMENDATION_KEY] = {
+            "day": self.clock.date().isoformat(),
+            "album_id": "7",
+            "details_loaded": True,
+            "title": "旧推荐",
+        }
+        await self.service.reset_today()
+        self.plugin._fetch_recommendation_page.return_value = _FakePage(
+            [("7", "a", [])]
+        )
+        self.service.targets = ["bot:FriendMessage:456"]
+        with self.assertRaisesRegex(ValueError, "暂无"):
+            await self.service.push_today()
+        self.plugin.context.send_message.assert_not_awaited()
+        self.assertEqual(self.saved(), {"recent_ids": ["7"]})
+
     async def test_crossing_midnight_during_fetch_does_not_return_stale_pick(self):
         async def fetch(album_id):
             if self.clock.day == 11:
@@ -580,9 +686,11 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
             await self.service.get_today()
         chosen = self.saved()["album_id"]
         self.assertFalse(self.saved()["details_loaded"])
+        self.assertEqual(self.saved()["recent_ids"], [])
         restarted = self.make_plugin()
         state, _ = await restarted.recommendation.get_today()
         self.assertEqual(state.album_id, chosen)
+        self.assertEqual(self.saved()["recent_ids"], [chosen])
         restarted._fetch_recommendation_page.assert_not_awaited()
         restarted.recommendation._fetch_detail.assert_awaited_once_with(chosen)
 
@@ -704,6 +812,7 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.saved()["sent_targets"], self.service.targets)
         await self.service.push_today()
         self.assertEqual(self.plugin.context.send_message.await_count, 3)
+        self.assertEqual(self.saved()["recent_ids"], [manual[0].album_id])
 
     async def test_push_checks_permissions_without_fetching_if_no_targets_allowed(self):
         self.service.targets = ["bot:GroupMessage:999", "bot:FriendMessage:999"]
@@ -903,11 +1012,14 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.storage[self.module.KV_RECOMMENDATION_KEY] = {
             "day": "2026-09-11",
             "album_id": "../escape",
+            "recent_ids": ["12", "34"],
         }
         with self.assertRaises(ValueError):
             await self.service.get_today()
         self.plugin._fetch_recommendation_page.assert_not_awaited()
         self.plugin.put_kv_data.assert_not_awaited()
+        await self.service.reset_today()
+        self.assertEqual(self.saved(), {"recent_ids": ["12", "34"]})
 
 
 if __name__ == "__main__":

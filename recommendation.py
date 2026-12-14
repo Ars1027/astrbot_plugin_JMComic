@@ -17,20 +17,25 @@ from astrbot.api.event import MessageChain
 if __package__:
     from .album_card import (
         album_message,
+        album_preview,
         fetch_album_cover,
         fetch_album_detail,
+        preview_chapter,
         validate_cover,
     )
 else:
     from album_card import (
         album_message,
+        album_preview,
         fetch_album_cover,
         fetch_album_detail,
+        preview_chapter,
         validate_cover,
     )
 
 
 KV_RECOMMENDATION_KEY = "jmcomic_daily_recommendation"
+HISTORY_LIMIT = 500
 ORDER_LABELS = {
     "mr": "Most Recent（最新发布）",
     "mv": "Most Viewed（最多观看）",
@@ -51,6 +56,7 @@ class DailyPick:
     source_order: str = "mr"
     source_period: str = "all"
     source_excluded_tags: list[str] = field(default_factory=list)
+    chapter_id: str | None = None
 
     @classmethod
     def restore(cls, raw):
@@ -88,6 +94,11 @@ class DailyPick:
         )
         if not isinstance(source_period, str) or source_period not in PERIOD_LABELS:
             raise ValueError("每日推荐快照的时间范围无效")
+        chapter_id = raw.get("chapter_id")
+        if chapter_id is not None and (
+            not isinstance(chapter_id, str) or not re.fullmatch(r"[0-9]*", chapter_id)
+        ):
+            raise ValueError("每日推荐快照的章节 ID 无效")
         return cls(
             day,
             album_id,
@@ -95,6 +106,7 @@ class DailyPick:
             details_loaded=bool(raw.get("details_loaded")),
             source_order=source_order,
             source_period=source_period,
+            chapter_id=chapter_id,
             **fields,
         )
 
@@ -153,9 +165,16 @@ class DailyRecommendation:
         # The API's time-based orders are mv_t/mv_w/mv_m; keep latest as plain mr.
         if self.order_by == "mr":
             self.period = "all"
-        self.excluded_tags = plugin._normalize_list(
-            plugin._cfg("recommendation", "exclude_tags", ["韩漫"])
+        configured_tags = plugin._normalize_list(
+            plugin._cfg("recommendation", "exclude_tags", ["韩漫", "青年漫"])
         )
+        # Allow a pasted hashtag list without splitting names containing spaces.
+        self.excluded_tags = [
+            tag
+            for entry in configured_tags
+            for tag in re.split(r"\s+(?=[#＃])", entry)
+            if self._tag_key(tag)
+        ]
         self._excluded_tag_keys = {self._tag_key(tag) for tag in self.excluded_tags}
 
         self.targets = []
@@ -183,6 +202,7 @@ class DailyRecommendation:
 
         self.cache_dir = plugin.data_dir / "recommendations"
         self.state: DailyPick | None = None
+        self._recent_ids: list[str] = []
         self._loaded = False
         self._lock = asyncio.Lock()
         self._push_lock = asyncio.Lock()
@@ -240,28 +260,55 @@ class DailyRecommendation:
                     logger.warning(f"每日推荐定时推送失败: {exc}")
             due = self.next_run(self.now())
 
-    async def _load(self):
+    async def _load(self, *, resetting: bool = False):
         if not self._loaded:
             raw = await self.plugin.get_kv_data(KV_RECOMMENDATION_KEY, {})
-            self.state = DailyPick.restore(raw)
+            snapshot = raw
+            recent_ids = []
+            if isinstance(raw, dict):
+                snapshot = raw.copy()
+                recent_ids = snapshot.pop("recent_ids", [])
+            if not isinstance(recent_ids, list) or any(
+                not isinstance(item, str) or not re.fullmatch(r"[0-9]+", item)
+                for item in recent_ids
+            ):
+                raise ValueError("每日推荐历史记录无效")
+            try:
+                self.state = DailyPick.restore(snapshot)
+            except (TypeError, ValueError):
+                # An admin reset can discard a broken pick without losing valid history.
+                if not resetting:
+                    raise
+                self.state = None
+            # Older snapshots contain only the last pick.
+            if self.state and self.state.details_loaded and "recent_ids" not in raw:
+                recent_ids = [self.state.album_id]
+            self._recent_ids = recent_ids[-HISTORY_LIMIT:]
             self._loaded = True
 
-    async def _save(self, state: DailyPick):
-        # Do not expose an unpersisted choice or delivery claim to another caller.
+    async def _save(self, state: DailyPick | None):
+        # Commit history and selection together. A pending detail retry isn't a pick yet.
+        recent_ids = self._recent_ids
+        if state and state.details_loaded and state.album_id not in recent_ids:
+            recent_ids = [*recent_ids, state.album_id][-HISTORY_LIMIT:]
+        snapshot = asdict(state) if state else {}
+        snapshot["recent_ids"] = recent_ids
         try:
-            await self.plugin.put_kv_data(KV_RECOMMENDATION_KEY, asdict(state))
+            await self.plugin.put_kv_data(KV_RECOMMENDATION_KEY, snapshot)
         except BaseException:
             # The write may have committed before an error/cancellation was reported.
             # Reload before another mutation rather than overwriting that decision.
             self._loaded = False
             raise
         self.state = state
+        self._recent_ids = recent_ids
 
     def _purge_covers(self, day: str):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         for path in self.cache_dir.iterdir():
             if re.fullmatch(
-                r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]+\.jpg(?:\.tmp)?", path.name
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]+(?:\.preview)?\.jpg(?:\.tmp)?",
+                path.name,
             ):
                 if path.is_file() and not path.name.startswith(day + "-"):
                     path.unlink()
@@ -277,7 +324,7 @@ class DailyRecommendation:
         validate_cover(content)
 
     async def _cover(self, state: DailyPick) -> bytes | None:
-        path = self.cache_dir / f"{state.day}-{state.album_id}.jpg"
+        path = self.cache_dir / f"{state.day}-{state.album_id}.preview.jpg"
         try:
             if path.exists():
                 content = path.read_bytes()
@@ -290,6 +337,16 @@ class DailyRecommendation:
                 self._fetch_cover(state.album_id), timeout=60
             )
             await asyncio.to_thread(self._validate_cover, content)
+            chapter_id = state.chapter_id
+            if chapter_id is None:
+                # An older daily snapshot only stored the title and tags.
+                try:
+                    chapter_id = preview_chapter(
+                        await self._fetch_detail(state.album_id)
+                    )
+                except Exception as exc:
+                    logger.warning(f"每日推荐 JM{state.album_id} 章节暂不可用: {exc}")
+            content = await album_preview(self.plugin, chapter_id or "", content)
             temp = path.with_suffix(".jpg.tmp")
             temp.write_bytes(content)
             temp.replace(path)
@@ -300,7 +357,8 @@ class DailyRecommendation:
 
     @staticmethod
     def _tag_key(tag: str) -> str:
-        text = unicodedata.normalize("NFKC", tag).strip().replace("韓", "韩").casefold()
+        text = unicodedata.normalize("NFKC", tag).strip().removeprefix("#").strip()
+        text = text.replace("韓", "韩").casefold()
         return "韩漫" if text == "hanman" else text
 
     def _is_excluded(self, tags: list[str]) -> bool:
@@ -308,6 +366,7 @@ class DailyRecommendation:
 
     async def _fetch_candidates(self):
         candidates = []
+        recent_ids = set(self._recent_ids)
         seen_ids = set()
         page_number = 1
         while len(candidates) < self.top_n:
@@ -337,6 +396,8 @@ class DailyRecommendation:
                 if item.album_id in seen_ids:
                     continue
                 seen_ids.add(item.album_id)
+                if item.album_id in recent_ids:
+                    continue
                 if self._is_excluded(item.tags + category_tags.get(item.album_id, [])):
                     continue
                 if self.excluded_tags:
@@ -350,6 +411,7 @@ class DailyRecommendation:
                         raise ValueError("推荐作品详情缺少标题，请稍后重试")
                     item.title = title
                     item.tags = tags
+                    item.chapter_id = preview_chapter(album)
                 candidates.append(item)
                 if len(candidates) == self.top_n:
                     break
@@ -367,20 +429,16 @@ class DailyRecommendation:
         # clearing its records so an old batch cannot mark the new pick as sent.
         async with self._push_lock:
             async with self._lock:
-                try:
-                    await self.plugin.put_kv_data(KV_RECOMMENDATION_KEY, {})
-                except BaseException:
-                    self._loaded = False
-                    raise
-                self.state = None
-                self._loaded = True
+                await self._load(resetting=True)
+                await self._save(None)
                 day = self.now().date().isoformat()
                 try:
                     if self.cache_dir.exists():
                         for path in self.cache_dir.iterdir():
                             if (
                                 re.fullmatch(
-                                    re.escape(day) + r"-[0-9]+\.jpg(?:\.tmp)?",
+                                    re.escape(day)
+                                    + r"-[0-9]+(?:\.preview)?\.jpg(?:\.tmp)?",
                                     path.name,
                                 )
                                 and path.is_file()
@@ -412,6 +470,7 @@ class DailyRecommendation:
                             source_order=self.order_by,
                             source_period=self.period,
                             source_excluded_tags=list(self.excluded_tags),
+                            chapter_id=chosen.chapter_id,
                         )
                     )
                 state = copy.deepcopy(self.state)
@@ -421,6 +480,7 @@ class DailyRecommendation:
                     if not state.title:
                         raise ValueError("推荐作品详情缺少标题，请稍后重试")
                     state.tags = self.plugin._normalize_tags(getattr(album, "tags", []))
+                    state.chapter_id = preview_chapter(album)
                     state.details_loaded = True
                     await self._save(state)
                 if self._is_excluded(state.tags):

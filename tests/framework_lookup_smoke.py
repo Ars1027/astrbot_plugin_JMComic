@@ -1,6 +1,7 @@
 """Run separately with an installed AstrBot environment; no platform sends."""
 
 import asyncio
+import base64
 import io
 import os
 import sys
@@ -19,6 +20,7 @@ async def check(root):
     from astrbot.core.platform.platform_metadata import PlatformMetadata
     from astrbot.core.star.star_handler import EventType, star_handlers_registry
 
+    import album_card
     import main
 
     plugin = main.JMComicPlugin(
@@ -69,15 +71,31 @@ async def check(root):
             results.extend([item async for item in handler.handler(plugin, event)])
         return results
 
+    album = SimpleNamespace(
+        name="Sample", tags=["a", "b"], episode_list=[("77", "1", "")]
+    )
+    page = SimpleNamespace(
+        iter_id_title_tag=lambda: iter([("123456", album.name, album.tags)]),
+        total=1,
+        page_count=1,
+        album=album,
+    )
     with (
         patch.object(
             main,
             "fetch_album_detail",
-            AsyncMock(return_value=SimpleNamespace(name="Sample", tags=["a", "b"])),
+            AsyncMock(return_value=album),
         ) as detail,
         patch.object(
             main, "fetch_album_cover", AsyncMock(return_value=buffer.getvalue())
         ),
+        patch.object(
+            album_card,
+            "_fetch_pages",
+            return_value=[(SimpleNamespace(is_gif=True), buffer.getvalue())] * 3,
+        ),
+        patch.object(plugin, "_fetch_search_page", return_value=page),
+        patch.object(plugin, "_fetch_ranking_page", return_value=page),
     ):
         for text in (
             "看看 JM 123456 和 jm789",
@@ -85,6 +103,8 @@ async def check(root):
             "!jmlookup jm123456",
             "/jm详情 JM123456",
             "jminfo JM123456",
+            "/jm搜索 sample",
+            "/jm热门",
         ):
             detail.reset_mock()
             result = await dispatch(event_for(text))
@@ -92,14 +112,21 @@ async def check(root):
             assert len(result[0].chain) == 2, text
             assert isinstance(result[0].chain[0], Image), text
             assert result[0].chain[0].file.startswith("base64://"), text
-            assert "ID: JM123456" in result[0].chain[1].text, text
-            detail.assert_awaited_once_with(plugin, "123456")
+            data = base64.b64decode(result[0].chain[0].file.removeprefix("base64://"))
+            with PILImage.open(io.BytesIO(data)) as preview:
+                assert preview.size == (1470, 2190), text
+            if text in ("/jm搜索 sample", "/jm热门"):
+                assert "1. JM123456" in result[0].chain[1].text, text
+                detail.assert_not_awaited()
+            else:
+                assert "ID: JM123456" in result[0].chain[1].text, text
+                detail.assert_awaited_once_with(plugin, "123456")
         for text, sender in (("123456", "123"), ("JM123456", "999")):
             detail.reset_mock()
             assert await dispatch(event_for(text, sender)) == []
             detail.assert_not_awaited()
     print(
-        "AstrBot real registry/filter/event/card smoke: 7 scenarios passed (no sends)"
+        "AstrBot real registry/filter/event/card smoke: 9 scenarios passed (no sends)"
     )
 
 

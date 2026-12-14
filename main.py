@@ -18,16 +18,22 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 if __package__:
     from .album_card import (
         album_message,
+        album_preview,
         fetch_album_cover,
         fetch_album_detail,
+        image_message,
+        preview_chapter,
         validate_cover,
     )
     from .recommendation import DailyRecommendation
 else:
     from album_card import (
         album_message,
+        album_preview,
         fetch_album_cover,
         fetch_album_detail,
+        image_message,
+        preview_chapter,
         validate_cover,
     )
     from recommendation import DailyRecommendation
@@ -182,6 +188,7 @@ class JMSearchResult:
     album_id: str
     title: str
     tags: list[str] = field(default_factory=list)
+    chapter_id: str = ""
 
 
 @dataclass
@@ -214,7 +221,7 @@ class NapCatHttpDeliveryError(RuntimeError):
     PLUGIN_NAME,
     "Ars1027",
     "JMComic 的 AstrBot 查询与异步下载插件",
-    "v0.5.0",
+    "v0.6.0",
 )
 class JMComicPlugin(Star):
     def _cfg(self, block: str, key: str, default):
@@ -342,6 +349,7 @@ class JMComicPlugin(Star):
         self.tasks: dict[str, JMComicTask] = {}
         self.query_sessions: dict[str, JMQuerySession] = {}
         self._task_lock = asyncio.Lock()
+        self.preview_slots = asyncio.Semaphore(3)
         self.recommendation = DailyRecommendation(self)
 
     async def initialize(self):
@@ -770,6 +778,35 @@ class JMComicPlugin(Star):
         chunk = self._query_session_chunk(session)
         await self._enrich_missing_tags(chunk)
         return self._render_query_session_chunk_text(session, chunk)
+
+    async def _first_query_result(
+        self, event: AstrMessageEvent, session: JMQuerySession, page: Any
+    ):
+        single = (
+            len(session.items) == 1
+            and session.page_no == 1
+            and session.page_count in (None, 1)
+            and session.total in (None, 1)
+        )
+        if not single:
+            return event.plain_result(await self._render_query_session_chunk(session))
+
+        item = session.items[0]
+        try:
+            # Exact ID searches can already carry the complete album.
+            album = getattr(page, "album", None)
+            if album is None:
+                album = await fetch_album_detail(self, item.album_id)
+            item.chapter_id = preview_chapter(album)
+            if self.search_enrich_tags and not item.tags:
+                item.tags = self._normalize_tags(getattr(album, "tags", []))
+        except Exception as exc:
+            logger.warning(f"JMComic 单本搜索详情获取失败 JM{item.album_id}: {exc}")
+        text = self._render_query_session_chunk_text(session, [item])
+        image = await self._album_image(item.album_id, item.chapter_id)
+        if image is None:
+            return event.plain_result(text)
+        return event.chain_result(image_message(text, image).chain)
 
     def _store_query_session(self, umo: str, session: JMQuerySession) -> None:
         self._purge_expired_query_sessions()
@@ -1405,8 +1442,8 @@ class JMComicPlugin(Star):
             "/jm热门 [日|周|月] [分类] [页码]\n"
             "/jm更多 或直接发送“更多”\n"
             "/jm详情 <id>\n"
-            "/jm识别 <JM号或纯数字>（封面、标题、完整标签）\n"
-            "/jm推荐（查看今日统一推荐，含封面与标签）\n"
+            "/jm识别 <JM号或纯数字>（封面与内页拼图、标题、完整标签）\n"
+            "/jm推荐（查看今日统一推荐，含预览拼图与标签）\n"
             "/jm重置推荐（管理员：清空今日推荐和推送记录，不立即群发）\n"
             "/jm下载 <id> [zip|pdf]\n"
             "/jm任务\n"
@@ -1486,9 +1523,9 @@ class JMComicPlugin(Star):
             if not session.items:
                 yield event.plain_result(f"{self._query_header(session)}\n没有找到结果。")
                 return
-            text = await self._render_query_session_chunk(session)
+            result = await self._first_query_result(event, session, result_page)
             self._store_query_session(event.unified_msg_origin, session)
-            yield event.plain_result(text)
+            yield result
         except Exception as exc:
             logger.warning(f"JMComic 搜索失败: {exc}")
             yield event.plain_result(f"搜索失败: {exc}")
@@ -1524,9 +1561,9 @@ class JMComicPlugin(Star):
             if not session.items:
                 yield event.plain_result(f"{self._query_header(session)}\n没有找到结果。")
                 return
-            text = await self._render_query_session_chunk(session)
+            result = await self._first_query_result(event, session, result_page)
             self._store_query_session(event.unified_msg_origin, session)
-            yield event.plain_result(text)
+            yield result
         except Exception as exc:
             logger.warning(f"JMComic 热门榜查询失败: {exc}")
             yield event.plain_result(f"热门榜查询失败: {exc}")
@@ -1582,16 +1619,19 @@ class JMComicPlugin(Star):
         if not title:
             raise ValueError("作品详情缺少标题，请稍后重试")
         tags = self._normalize_tags(getattr(album, "tags", []))
-        cover = None
+        image = await self._album_image(album_id, preview_chapter(album))
+        return album_message(album_id, title, tags, image)
+
+    async def _album_image(self, album_id: str, chapter_id: str) -> bytes | None:
         try:
             content = await asyncio.wait_for(
                 fetch_album_cover(self, album_id), timeout=60
             )
             await asyncio.to_thread(validate_cover, content)
-            cover = content
+            return await album_preview(self, chapter_id, content)
         except Exception as exc:
             logger.warning(f"JMComic JM{album_id} 封面暂不可用: {exc}")
-        return album_message(album_id, title, tags, cover)
+            return None
 
     @filter.command("jm识别", alias={"jmlookup"})
     async def identify(self, event: AstrMessageEvent):

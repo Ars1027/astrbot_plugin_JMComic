@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image
 
-from test_helpers import _Context, _FakeEvent, _install_astrbot_stubs
+from test_helpers import _Context, _FakeEvent, _FakePage, _install_astrbot_stubs
 
 
 class _Image:
@@ -36,8 +36,8 @@ class _LookupEvent(_FakeEvent):
         return chain
 
 
-def _valid_cover():
-    image = Image.new("RGB", (1, 1), (20, 40, 60))
+def _valid_cover(color=(20, 40, 60)):
+    image = Image.new("RGB", (20, 30), color)
     output = io.BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()
@@ -167,6 +167,117 @@ class LookupTests(unittest.IsolatedAsyncioTestCase):
         for unwanted in ("检测到", "识别到", "每日推荐", "来源:"):
             self.assertNotIn(unwanted, card.chain[1].text)
         self.assertNotIn("封面暂不可用", card.chain[1].text)
+
+    def preview_client(self, count):
+        photo = mock.MagicMock()
+        photo.__len__.return_value = count
+        photo.create_image_detail.side_effect = lambda i: types.SimpleNamespace(
+            download_url=str(i), is_gif=True
+        )
+        client = mock.AsyncMock()
+        client.__aenter__.return_value = client
+        client.get_photo_detail.return_value = photo
+        self.plugin._build_option = mock.Mock()
+        self.plugin._build_option.return_value.new_jm_async_client.return_value = client
+        return client
+
+    async def test_card_samples_three_interior_pages_and_renders_in_reading_order(self):
+        client = self.preview_client(10)
+        colors = {"1": "red", "4": "lime", "8": "blue"}
+        client.get_jm_image.side_effect = lambda url: types.SimpleNamespace(
+            content=_valid_cover(colors[url])
+        )
+        album = types.SimpleNamespace(
+            name="标题", tags=["a"], episode_list=[("77", "1", "")]
+        )
+        with (
+            mock.patch.object(self.main, "fetch_album_detail", return_value=album),
+            mock.patch.object(
+                self.main, "fetch_album_cover", return_value=_valid_cover("white")
+            ),
+            mock.patch.object(
+                self.cards.random, "sample", return_value=[8, 1, 4]
+            ) as sample,
+        ):
+            card = await self.plugin._album_card("123")
+        sample.assert_called_once_with(range(1, 9), 3)
+        client.get_photo_detail.assert_awaited_once_with("77", fetch_album=False)
+        self.assertEqual(client.get_jm_image.await_count, 3)
+        client.__aexit__.assert_awaited_once()
+        self.assertEqual(len(card.chain), 2)
+        self.assertEqual(
+            card.chain[1].text, "标题: 标题\nID: JM123\n标签: a\n下载: /jm下载 123"
+        )
+        with Image.open(io.BytesIO(card.chain[0].content)) as image:
+            self.assertEqual(image.format, "JPEG")
+            for (x, y), expected in zip(
+                [(1, 1), (3, 1), (1, 3), (3, 3)],
+                [(255, 255, 255), (255, 0, 0), (0, 255, 0), (0, 0, 255)],
+            ):
+                pixel = image.getpixel((image.width * x // 4, image.height * y // 4))
+                self.assertTrue(all(abs(a - b) < 4 for a, b in zip(pixel, expected)))
+
+    async def test_short_chapter_partial_failure_and_cover_fallback(self):
+        cover = _valid_cover()
+        client = self.preview_client(3)
+        client.get_jm_image.side_effect = [
+            RuntimeError("offline"),
+            types.SimpleNamespace(content=_valid_cover("red")),
+        ]
+        content = await self.cards.album_preview(self.plugin, "77", cover)
+        self.assertEqual(client.get_jm_image.await_count, 2)
+        with Image.open(io.BytesIO(content)) as image:
+            self.assertGreater(image.width, image.height)
+        client.get_jm_image.side_effect = lambda _: types.SimpleNamespace(
+            content=b"bad"
+        )
+        self.assertEqual(
+            await self.cards.album_preview(self.plugin, "77", cover), cover
+        )
+        client.get_photo_detail.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.cards.album_preview(self.plugin, "77", cover)
+
+    async def test_single_search_and_ranking_add_image_without_changing_text(self):
+        album = types.SimpleNamespace(episode_list=[("77", "1", "")], tags=["a", "b"])
+        page = _FakePage([("123", "单本", [])], total=1)
+        page.album = album
+        self.plugin._fetch_search_page = mock.AsyncMock(return_value=page)
+        self.plugin._fetch_ranking_page = mock.AsyncMock(return_value=page)
+        self.plugin._album_image = mock.AsyncMock(return_value=_valid_cover())
+        with mock.patch.object(self.main, "fetch_album_detail") as detail:
+            for handler, text, header in (
+                (self.plugin.search, "/jm搜索 单本", "JMComic 搜索: 单本"),
+                (self.plugin.ranking, "/jm热门", "JMComic 热门榜: 周榜 / 全部"),
+            ):
+                replies = await self._texts(handler(_LookupEvent(text=text)))
+                image, body = replies[0]
+                self.assertEqual(image.content, _valid_cover())
+                self.assertEqual(
+                    body.text, header + " (第 1/1 页)\n1. JM123  单本\n   标签: a, b"
+                )
+            detail.assert_not_awaited()
+        self.plugin._album_image.assert_awaited_with("123", "77")
+
+        del page.album
+        self.plugin.search_enrich_tags = False
+        with mock.patch.object(self.main, "fetch_album_detail", return_value=album):
+            replies = await self._texts(
+                self.plugin.search(_LookupEvent(text="/jm搜索 单本"))
+            )
+        self.assertIn("标签: -", replies[0][-1].text)
+
+    async def test_multi_result_never_fetches_previews_even_with_page_size_one(self):
+        self.plugin.search_page_size = 1
+        self.plugin._fetch_search_page = mock.AsyncMock(
+            return_value=_FakePage([("1", "a", ["t"]), ("2", "b", ["t"])])
+        )
+        self.plugin._album_image = mock.AsyncMock()
+        first = await self._texts(self.plugin.search(_LookupEvent(text="/jm搜索 多本")))
+        last = await self._texts(self.plugin.more(_LookupEvent(text="/jm更多")))
+        self.assertIn("JM1", first[0].text)
+        self.assertIn("JM2", last[0].text)
+        self.plugin._album_image.assert_not_awaited()
 
     async def test_cover_invalid_or_network_failure_becomes_unavailable_text(self):
         album = types.SimpleNamespace(name="标题", tags=["a", "b"])

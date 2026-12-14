@@ -339,6 +339,7 @@ class JMComicPluginHelperTests(unittest.TestCase):
                     [("101", "only title", ["a", "b", "c", "d"])],
                 )
 
+            self._install_fake_tag_client(plugin, {})
             plugin._fetch_search_page = fake_fetch
             event = _FakeEvent(text="/jm搜索 only")
             texts = asyncio.run(_collect_plain(plugin.search(event)))
@@ -443,7 +444,7 @@ class JMComicPluginHelperTests(unittest.TestCase):
             calls = self._install_fake_tag_client(plugin, {"101": ["hidden"]})
 
             async def fake_fetch(_query, _page):
-                return _FakePage([("101", "title one", [])])
+                return _FakePage([("101", "title one", []), ("102", "title two", [])])
 
             plugin._fetch_search_page = fake_fetch
             event = _FakeEvent(text="/jm搜索 keyword")
@@ -541,6 +542,7 @@ class JMComicPluginHelperTests(unittest.TestCase):
     def test_ranking_defaults_to_week_all(self):
         with tempfile.TemporaryDirectory() as tmp:
             plugin = self._plugin({"download": {"download_base_dir": tmp}})
+            self._install_fake_tag_client(plugin, {})
             calls = []
 
             async def fake_fetch(period, category, page):
